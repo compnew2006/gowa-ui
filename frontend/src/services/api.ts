@@ -96,17 +96,40 @@ async function refreshAccessToken(): Promise<void> {
   }
 }
 
+/**
+ * Endpoints whose 401 must NOT trigger the refresh-then-redirect logic:
+ * only the credential-issuing / public auth endpoints, where refreshing
+ * would recurse (refresh), resurrect a session being ended (logout), or
+ * bounce an unauthenticated visitor off the login/register page.
+ *
+ * Authenticated auth endpoints such as /auth/ws-token and /auth/switch-org
+ * are deliberately NOT exempt: their 401 means the access token expired, so
+ * they go through the same single-flight refresh (and, if that fails, the
+ * clear-session + redirect-to-login path) as any other endpoint. Exempting
+ * ws-token let an expired-session tab retry it forever without ever being
+ * sent to /login (13 Dec 2026 CRM outage).
+ */
+const AUTH_REFRESH_EXEMPT_PATHS = new Set([
+  '/auth/login',
+  '/auth/register',
+  '/auth/refresh',
+  '/auth/logout',
+])
+
+export function isAuthRefreshExempt(url?: string | null): boolean {
+  if (!url) return false
+  const path = url.split(/[?#]/)[0]
+  return AUTH_REFRESH_EXEMPT_PATHS.has(path) || path.startsWith('/auth/sso/')
+}
+
 // Response interceptor for error handling
 api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
     const originalRequest = error.config as InternalAxiosRequestConfig & { _retry?: boolean }
 
-    // Skip token refresh logic for auth endpoints
-    const isAuthEndpoint = originalRequest?.url?.startsWith('/auth/')
-
-    // Handle 401 errors - try to refresh token (but not for auth endpoints)
-    if (error.response?.status === 401 && !originalRequest._retry && !isAuthEndpoint) {
+    // Handle 401 errors - try to refresh token (but not for exempt endpoints)
+    if (error.response?.status === 401 && !originalRequest._retry && !isAuthRefreshExempt(originalRequest?.url)) {
       originalRequest._retry = true
 
       // If a refresh is already in flight, queue this request to wait for it
